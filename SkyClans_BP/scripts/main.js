@@ -7,7 +7,7 @@ import { addMoney, fmt } from "./money.js";
 import { getStartingMoney } from "./serverSettings.js";
 import { crateMenu, crateOfKey } from "./crates.js";
 import { registerCommands } from "./commands.js";
-import { loadClans } from "./clans.js";
+import { cleanUpClans, loadClans } from "./clans.js";
 import { CORE_ID, clanOfCore, registerIslands } from "./islands.js";
 import { openCoreMenu } from "./menus/coreMenu.js";
 import { registerIslandUpgrades } from "./islandUpgrades.js";
@@ -26,7 +26,11 @@ registerNpcs(); // shop NPCs
 registerIslandClear(); // disbanded islands are cleared back to air
 registerKeyDrops(); // spawner-shop mobs can drop crate keys
 registerRaids(); // raids, raid shield, insurance payouts
-world.afterEvents.worldLoad.subscribe(() => loadClans());
+world.afterEvents.worldLoad.subscribe(() => {
+  loadClans();
+  cleanUpClans(); // removes clans that were disbanded but saved again by mistake
+});
+world.afterEvents.playerSpawn.subscribe(({ player }) => cleanUpClans([player]));
 
 const MENU_ITEM = "skyclans:menu";
 

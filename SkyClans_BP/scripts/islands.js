@@ -148,7 +148,7 @@ export async function buildIsland(player, clan) {
     // loads each part of it as it goes - more reliable than one big fill
     clan.island.wallsFull = false;
     markIslandBuilt(clan);
-    queueWalls();
+    queueWalls(clan);
     ensureCore(clan);
     player.sendMessage("§a✔ Your island is ready!");
   } finally {

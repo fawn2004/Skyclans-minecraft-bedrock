@@ -1,5 +1,5 @@
 import { BlockVolume, system, world } from "@minecraft/server";
-import { ISLAND, can, clanOf, allClans, onlineMembers, plotAt, saveClan } from "./clans.js";
+import { ISLAND, can, clanById, clanOf, allClans, onlineMembers, plotAt, saveClan } from "./clans.js";
 import { fmt } from "./money.js";
 
 // ============================================================================
@@ -143,25 +143,26 @@ const WALL_BOTTOM = -64;
 const WALL_TOP = 319; // the highest block in the world (320 is outside it and makes /fill fail)
 let wallBusy = false;
 
-/** Wall slices for a plot of `size`: [{ from, to }] up to 16 blocks long, full height. */
+/** The 4 sides of the wall for a plot of `size`: [{ from, to }], each one block thick, full height. */
 function wallSlices(cx, cz, size) {
   const half = size / 2;
   const x0 = cx - half - 1, x1 = cx + half, z0 = cz - half - 1, z1 = cz + half;
-  const out = [];
-  for (let x = x0; x <= x1; x += 16) {
-    const xe = Math.min(x + 15, x1);
-    out.push({ from: { x, z: z0 }, to: { x: xe, z: z0 } }, { from: { x, z: z1 }, to: { x: xe, z: z1 } });
-  }
-  for (let z = z0 + 1; z <= z1 - 1; z += 16) {
-    const ze = Math.min(z + 15, z1 - 1);
-    out.push({ from: { x: x0, z }, to: { x: x0, z: ze } }, { from: { x: x1, z }, to: { x: x1, z: ze } });
-  }
-  return out;
+  return [
+    { from: { x: x0, z: z0 }, to: { x: x1, z: z0 } }, // north
+    { from: { x: x0, z: z1 }, to: { x: x1, z: z1 } }, // south
+    { from: { x: x0, z: z0 + 1 }, to: { x: x0, z: z1 - 1 } }, // west
+    { from: { x: x1, z: z0 + 1 }, to: { x: x1, z: z1 - 1 } }, // east
+  ];
 }
 
-/** Starts building / fixing border walls in the background (new islands call this). */
-export function queueWalls() {
-  runWallJobs();
+/** Starts building the border wall for this clan's new island straight away. */
+export function queueWalls(clan) {
+  if (clan && !clan.island.wallJob) {
+    clan.island.wallJob = { oldSize: null, newSize: clan.island.size, step: 0, repair: true };
+    saveClan(clan);
+  }
+  if (clan) wallJob(clan).catch((e) => console.warn(`[SkyClans] border error: ${e}`));
+  else runWallJobs();
 }
 
 // Island Size used to be an upgrade (100 -> 150 -> 200 -> 300). Now every island is
@@ -209,10 +210,28 @@ async function runWallJobs() {
   }
 }
 
+const wallRunning = new Set(); // clan ids whose wall is being built right now
+
 async function wallJob(clan) {
+  if (wallRunning.has(clan.id)) return;
+  wallRunning.add(clan.id);
+  try {
+    await wallJobInner(clan);
+  } finally {
+    wallRunning.delete(clan.id);
+  }
+}
+
+async function wallJobInner(clan) {
   const dim = world.getDimension("minecraft:overworld");
   const { cx, cz } = clan.island;
   const job = clan.island.wallJob;
+  if (!job) return;
+  if (!job.sides) {
+    // jobs saved by older versions counted 16-block pieces: start again by whole sides
+    job.sides = true;
+    job.step = 0;
+  }
   // first remove the old walls (only barrier blocks), then build the new ones
   const steps = [
     ...(job.oldSize ? wallSlices(cx, cz, job.oldSize).map((s) => ({ ...s, remove: true })) : []),
@@ -221,6 +240,7 @@ async function wallJob(clan) {
   const area = `skyclans_wall_${clan.island.index}`;
   let lastTold = Math.floor((job.step / steps.length) * 4);
   for (let i = job.step; i < steps.length; i++) {
+    if (!clanById(clan.id)) return; // disbanded part way through: stop
     const s = steps[i];
     // both ends of the slice must be loaded, or the fill fails
     if (!(await loadSlice(dim, s, area))) {
@@ -231,11 +251,12 @@ async function wallJob(clan) {
       saveClan(clan);
       return; // runWallJobs tries again in 30 seconds
     }
+    // a whole side at once: 2 fills of up to 152 x 192 (under the 32768 block limit)
     for (const [ya, yb] of [[WALL_BOTTOM, 127], [128, WALL_TOP]]) {
       fillSlice(dim, { x: s.from.x, y: ya, z: s.from.z }, { x: s.to.x, y: yb, z: s.to.z }, s.remove);
     }
     job.step = i + 1;
-    if (i % 8 === 0) saveClan(clan);
+    saveClan(clan);
     const quarter = Math.floor((job.step / steps.length) * 4);
     if (!job.repair && quarter > lastTold && quarter < 4) {
       lastTold = quarter;
@@ -264,7 +285,7 @@ function fillSlice(dim, from, to, remove) {
   } catch {} // removing where there's no barrier "fails" - that's fine
 }
 
-/** Loads both ends of a wall slice (with a small ticking area if needed). */
+/** Loads a whole wall side (one thin ticking area along it, about 10 chunks). */
 async function loadSlice(dim, s, area) {
   const loaded = (x, z) => {
     try {
@@ -273,16 +294,22 @@ async function loadSlice(dim, s, area) {
       return false;
     }
   };
-  const ok = () => loaded(s.from.x, s.from.z) && loaded(s.to.x, s.to.z);
+  // every chunk along the side has to be loaded for the fill to work
+  const ok = () => {
+    const len = Math.max(s.to.x - s.from.x, s.to.z - s.from.z);
+    for (let d = 0; d <= len; d += 16) {
+      if (!loaded(Math.min(s.from.x + d, s.to.x), Math.min(s.from.z + d, s.to.z))) return false;
+    }
+    return loaded(s.to.x, s.to.z);
+  };
   if (ok()) return true;
-  const mx = Math.floor((s.from.x + s.to.x) / 2), mz = Math.floor((s.from.z + s.to.z) / 2);
   try {
     dim.runCommand(`tickingarea remove ${area}`);
   } catch {}
   try {
-    dim.runCommand(`tickingarea add circle ${mx} 64 ${mz} 2 ${area} true`);
+    dim.runCommand(`tickingarea add ${s.from.x} 0 ${s.from.z} ${s.to.x} 0 ${s.to.z} ${area} true`);
   } catch (e) {
-    console.warn(`[SkyClans] tickingarea failed at ${mx},${mz}: ${e}`);
+    console.warn(`[SkyClans] tickingarea failed along ${s.from.x},${s.from.z}: ${e}`);
   }
   for (let t = 0; t < 300; t += 5) {
     if (ok()) return true;

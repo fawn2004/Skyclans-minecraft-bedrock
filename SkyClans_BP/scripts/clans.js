@@ -38,8 +38,10 @@ const CAN = {
 
 const PREFIX = "skyclans:clan:";
 const clans = new Map(); // id -> clan
+const deleted = new Set(); // disbanded clan ids: never saved again (old jobs may still hold the clan)
 
 function save(c) {
+  if (deleted.has(c.id)) return;
   clans.set(c.id, c);
   world.setDynamicProperty(PREFIX + c.id, JSON.stringify(c));
 }
@@ -90,7 +92,44 @@ export function membersOf(clan) {
 }
 
 export function onlineMembers(clan) {
-  return world.getAllPlayers().filter((p) => clan.members[p.id]);
+  return world.getAllPlayers().filter((p) => clan.members[p.id] && clanOf(p)?.id === clan.id);
+}
+
+/** Wipes a clan completely: its saved data, its members' link to it, and (unless
+ *  another clan sits on the same plot) its island, which is cleared back to air. */
+function deleteClan(clan) {
+  deleted.add(clan.id);
+  clans.delete(clan.id);
+  world.setDynamicProperty(PREFIX + clan.id, undefined);
+  for (const p of world.getAllPlayers()) {
+    if (p.getDynamicProperty("skyclans:clan") === clan.id) p.setDynamicProperty("skyclans:clan", undefined);
+  }
+  for (const [pid, list] of invites) invites.set(pid, list.filter((i) => i.clanId !== clan.id));
+  const is = clan.island;
+  const shared = is && allClans().some((c) => c.island && c.island.cx === is.cx && c.island.cz === is.cz);
+  if (is && !shared) onDisband(clan);
+}
+
+/**
+ * Removes "ghost" clans: a player listed in a clan they're no longer linked to
+ * (e.g. a clan that was disbanded but got saved again by an old background job)
+ * is taken off it, and a clan left with nobody in it is deleted.
+ */
+export function cleanUpClans(players = world.getAllPlayers()) {
+  for (const p of players) {
+    const mine = p.getDynamicProperty("skyclans:clan");
+    for (const c of allClans()) {
+      if (!c.members[p.id] || c.id === mine) continue;
+      delete c.members[p.id];
+      if (Object.keys(c.members).length === 0) {
+        console.warn(`[SkyClans] removed leftover clan ${c.name}`);
+        deleteClan(c);
+      } else {
+        if (!Object.values(c.members).some((m) => m.rank === "owner")) Object.values(c.members)[0].rank = "owner";
+        save(c);
+      }
+    }
+  }
 }
 
 // ---- island plots --------------------------------------------------------------------
@@ -273,16 +312,13 @@ export function transfer(player, targetId) {
   save(clan);
 }
 
-/** Deletes the clan. The island stays where it is (its plot isn't reused). */
+/** Deletes the clan and everything about it. Its island is cleared and the spot reused. */
 export function disband(player) {
   const clan = clanOf(player);
   if (!clan) return "You're not in a clan.";
   if (rankOf(clan, player.id) !== "owner") return "Only the owner can disband the clan.";
   if (inRaid(clan.id)) return "You can't disband during a raid.";
-  clans.delete(clan.id);
-  world.setDynamicProperty(PREFIX + clan.id, undefined);
-  for (const p of onlineMembers(clan)) p.setDynamicProperty("skyclans:clan", undefined);
-  onDisband(clan); // clear the island back to air and free the spot
+  deleteClan(clan); // all its data goes; the island is cleared back to air and the spot freed
 }
 
 export function setHome(player) {
